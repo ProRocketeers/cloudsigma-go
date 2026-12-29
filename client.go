@@ -22,13 +22,16 @@ const maxResponseBytes = 8 << 20
 // host and path without a scheme, e.g. "prg1.t-cloud.eu/api/2.0/". A scheme is
 // accepted too, which lets tests point the client at an httptest server.
 type Config struct {
-	BaseURL     string
-	Username    string
-	Password    string
-	OTPSecret   string
+	BaseURL   string
+	Username  string
+	Password  string
+	OTPSecret string
+	// Impersonate is the UUID of the user to act as, or empty for none. Login
+	// fails unless the API then reports exactly this UUID as the current user.
 	Impersonate string
-	UserAgent   string
-	Timeout     time.Duration
+	// UserAgent is sent with every request that sets no User-Agent of its own.
+	UserAgent string
+	Timeout   time.Duration
 	// SessionCacheDir enables local, private session reuse when nonempty.
 	// It coordinates only processes sharing this directory on one host.
 	SessionCacheDir string
@@ -61,10 +64,9 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	if err := refresher.initialize(ctx); err != nil {
 		return nil, err
 	}
-	_, initialJar := refresher.snapshot()
 
 	return &Client{
-		http:      &http.Client{Jar: initialJar, Timeout: timeout, Transport: refresher.transport()},
+		http:      refresher.client(),
 		base:      auth.root,
 		refresher: refresher,
 	}, nil
@@ -87,10 +89,15 @@ func (c *Client) Close() {
 }
 
 // HTTPClient returns the underlying client, for callers that need to drive the
-// SDK or issue bespoke requests through the same session.
+// SDK or issue bespoke requests through the same session. It follows no
+// redirect: a 3xx is returned as the response, or as a *url.Error when its
+// Location header is malformed.
 func (c *Client) HTTPClient() *http.Client { return c.http }
 
-// Get issues a GET and decodes the JSON response into out (when non-nil).
+// Get issues a GET and decodes the JSON response into out (when non-nil). Like
+// Post, Put and Delete it follows no redirect: a 3xx is an *APIError, or the
+// *url.Error net/http returns when the Location header is malformed. A 2xx
+// without a body is ErrEmptyResponse when out is non-nil.
 func (c *Client) Get(ctx context.Context, path string, out any) error {
 	return c.do(ctx, http.MethodGet, path, nil, out)
 }
@@ -131,6 +138,9 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		request.Header.Set("Content-Type", "application/json")
 	}
 	request.Header.Set("Accept", "application/json")
+	if userAgent := c.refresher.auth.userAgent; userAgent != "" {
+		request.Header.Set("User-Agent", userAgent)
+	}
 
 	response, err := c.http.Do(request)
 	if err != nil {
@@ -154,29 +164,25 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 
 	payload, readErr := readCapped(response.Body, maxResponseBytes)
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		apiErr := &APIError{
+		body := strings.TrimSpace(string(payload))
+		if readErr != nil {
+			body = unreadBody(readErr, maxResponseBytes)
+		}
+		return &APIError{
 			StatusCode: response.StatusCode,
+			Body:       body,
 			Method:     method,
 			URL:        endpoint,
 		}
-		switch {
-		case readErr == nil:
-			apiErr.Body = strings.TrimSpace(string(payload))
-		case errors.Is(readErr, ErrResponseTooLarge):
-			// Keep the status: callers branch on it, and a truncated body would mislead.
-			apiErr.Body = fmt.Sprintf("<response body exceeded %d bytes>", maxResponseBytes)
-		default:
-			return readErr
-		}
-		return apiErr
 	}
 	if readErr != nil {
 		return readErr
 	}
-	if out != nil && len(bytes.TrimSpace(payload)) > 0 {
-		if err := json.Unmarshal(payload, out); err != nil {
-			return err
-		}
+	if out == nil {
+		return nil
 	}
-	return nil
+	if len(bytes.TrimSpace(payload)) == 0 {
+		return fmt.Errorf("%w: %s %s answered %d", ErrEmptyResponse, method, endpoint, response.StatusCode)
+	}
+	return json.Unmarshal(payload, out)
 }

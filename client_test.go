@@ -282,9 +282,8 @@ func newTestClientWithClock(ctx context.Context, cfg Config, now time.Time) (*Cl
 	if err := refresher.initialize(ctx); err != nil {
 		return nil, err
 	}
-	_, jar := refresher.snapshot()
 	return &Client{
-		http:      &http.Client{Jar: jar, Timeout: timeout, Transport: refresher.transport()},
+		http:      refresher.client(),
 		base:      auth.root,
 		refresher: refresher,
 	}, nil

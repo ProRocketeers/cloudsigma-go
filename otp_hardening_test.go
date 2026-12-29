@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -338,6 +339,8 @@ func TestKnownAcceptedStepWaitsAcrossImpersonationTargets(t *testing.T) {
 		case strings.Contains(r.URL.Path, "/impersonate/"):
 			targets = append(targets, r.URL.Path)
 			_, _ = io.WriteString(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "/profile/"):
+			_, _ = fmt.Fprintf(w, `{"uuid":%q}`, path.Base(targets[len(targets)-1]))
 		default:
 			http.NotFound(w, r)
 		}
@@ -582,7 +585,7 @@ func TestAcceptedOTPStorageFailureFailsClosedAndKeepsProcessKnowledge(t *testing
 			}
 			_, _ = io.WriteString(w, `{}`)
 		case "":
-			_, _ = io.WriteString(w, `{}`)
+			_, _ = io.WriteString(w, `{"uuid":"another-target"}`) // impersonate, then profile
 		default:
 			http.NotFound(w, r)
 		}
@@ -784,6 +787,15 @@ func TestSessionCacheAcceptedOTPCoordinatesAcrossProcessesAndTargets(t *testing.
 				mu.Unlock()
 			}
 			_, _ = io.WriteString(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "/profile/"):
+			cookie, _ := r.Cookie("sessionid")
+			mu.Lock()
+			defer mu.Unlock()
+			for target, session := range targetSessions {
+				if cookie != nil && cookie.Value == session {
+					_, _ = fmt.Fprintf(w, `{"uuid":%q}`, target)
+				}
+			}
 		case strings.HasSuffix(r.URL.Path, "/protected/"):
 			_, _ = io.WriteString(w, `{}`)
 		default:

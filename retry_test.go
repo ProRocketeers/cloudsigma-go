@@ -19,7 +19,12 @@ func TestRetryAfterSecondsAndHTTPDate(t *testing.T) {
 	if got := parseRetryAfter(now.Add(13*time.Second).Format(http.TimeFormat), now); got != 13*time.Second {
 		t.Fatalf("HTTP date = %s", got)
 	}
-	for _, value := range []string{"bad", "-1", now.Add(-time.Second).Format(http.TimeFormat)} {
+	for _, value := range []string{"120", "121", "86400", "9223372036854775807", "99999999999999999999999", now.Add(24 * time.Hour).Format(http.TimeFormat), "Fri, 31 Dec 9999 23:59:59 GMT"} {
+		if got := parseRetryAfter(value, now); got != maxRetryAfter {
+			t.Errorf("%q = %s, want the %s cap", value, got, maxRetryAfter)
+		}
+	}
+	for _, value := range []string{"", "0", "bad", "-1", "-99999999999999999999999", now.Add(-time.Second).Format(http.TimeFormat)} {
 		if got := parseRetryAfter(value, now); got != 0 {
 			t.Errorf("%q = %s, want zero", value, got)
 		}

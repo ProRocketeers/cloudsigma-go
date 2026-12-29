@@ -33,6 +33,8 @@ func TestImpersonationClosureUsesFreshSession(t *testing.T) {
 		case strings.Contains(r.URL.Path, "/impersonate/"):
 			impersonate++
 			_, _ = io.WriteString(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "/profile/"):
+			_, _ = io.WriteString(w, `{"uuid":"target"}`)
 		case strings.HasSuffix(r.URL.Path, "/protected/"):
 			operations++
 			cookie, _ := r.Cookie("sessionid")
