@@ -35,31 +35,60 @@ func legacyAccountRetryKey(key SessionKey) SessionKey {
 	}
 }
 
+// loadRetryBounded is Load with RetryNotBefore at most maxRetryAfter ahead. A
+// later deadline, persisted before that cap existed, is also rewritten: bounded
+// in memory only, it would block every start until it passed. Callers hold the
+// account lock.
+func (s *FileSessionStore) loadRetryBounded(ctx context.Context, key SessionKey) (SessionRecord, error) {
+	record, err := s.Load(ctx, key)
+	bound := s.now().Add(maxRetryAfter)
+	if !record.RetryNotBefore.After(bound) {
+		return record, err
+	}
+	record.RetryNotBefore = bound
+	if err != nil {
+		record.Cookies = nil // Save refuses the expired cookies Load reported
+	}
+	if saveErr := s.Save(ctx, key, record); saveErr != nil {
+		return SessionRecord{}, saveErr
+	}
+	return record, err
+}
+
 func (s *FileSessionStore) loadAccountRetry(ctx context.Context, key SessionKey) (time.Time, error) {
 	canonicalKey := accountRetryKey(key)
-	deadline := time.Time{}
-	record, err := s.Load(ctx, canonicalKey)
-	if err == nil {
-		deadline = record.RetryNotBefore
-	} else if !errors.Is(err, ErrSessionCacheNotFound) {
+	deadline, err := s.loadRetryDeadline(ctx, canonicalKey)
+	if err != nil {
 		return time.Time{}, err
 	}
-
 	legacyKey := legacyAccountRetryKey(key)
 	if legacyKey.Endpoint == canonicalKey.Endpoint && legacyKey.Username == canonicalKey.Username {
 		return deadline, nil
 	}
-	legacy, err := s.Load(ctx, legacyKey)
-	if errors.Is(err, ErrSessionCacheNotFound) {
-		return deadline, nil
-	}
+	legacy, err := s.loadRetryDeadline(ctx, legacyKey)
 	if err != nil {
 		return time.Time{}, err
 	}
-	if legacy.RetryNotBefore.After(deadline) {
-		deadline = legacy.RetryNotBefore
+	if legacy.After(deadline) {
+		deadline = legacy
 	}
 	return deadline, nil
+}
+
+// loadRetryDeadline returns one entry's deadline, zero when there is none. A
+// corrupt entry may have held any deadline up to the cap, so it is replaced by
+// the longest one: login waits that out instead of failing until someone
+// deletes the file.
+func (s *FileSessionStore) loadRetryDeadline(ctx context.Context, key SessionKey) (time.Time, error) {
+	record, err := s.loadRetryBounded(ctx, key)
+	if errors.Is(err, ErrSessionCacheNotFound) {
+		return time.Time{}, nil
+	}
+	if errors.Is(err, ErrSessionCacheCorrupt) {
+		deadline := s.now().Add(maxRetryAfter)
+		return deadline, s.Save(ctx, key, SessionRecord{RetryNotBefore: deadline})
+	}
+	return record.RetryNotBefore, err
 }
 
 func (s *FileSessionStore) saveAccountRetry(ctx context.Context, key SessionKey, deadline time.Time) error {

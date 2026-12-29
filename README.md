@@ -19,11 +19,49 @@ It implements the browser flow required by CloudSigma accounts that enforce
 
 The module uses only the Go standard library — there are no `require` entries.
 
+An empty or malformed base32 OTP secret fails before any request is sent, so it does not
+spend a login from the account's authentication budget.
+
 ## Install
 
 ```sh
 go get github.com/ProRocketeers/cloudsigma-go
 ```
+
+## Impersonation
+
+With `Impersonate` set, the handshake ends with two more requests:
+
+1. `GET impersonate/<uuid>/`. A 2xx is accepted, and so is a redirect within the
+   API's own origin that does not lead to a login page (T-Cloud answers `302` to
+   its web UI). The redirect target is never fetched.
+2. `GET profile/`. The `uuid` it reports must equal `Impersonate`, ignoring case,
+   so `Impersonate` must be the target user's UUID.
+
+Anything else fails with an `*AuthError` of stage `impersonation`; a client is
+never returned while it would act on the authenticating login's own account. A
+refusal (`401`, `403` or a redirect to a login page) and a profile naming
+another user have kind `permission_denied`.
+
+A session taken from the session cache is confirmed with the same `profile/`
+read before it is used:
+
+- Confirmed: it is used without a login.
+- Refused, or the answer is not the target's profile: a fresh login replaces it.
+- No clear answer (transport error, timeout, `429` or `5xx`): the call fails with
+  an `*AuthError` of stage `impersonation`. No login is spent and the cached
+  session is kept for the next try. A `429` also holds back the account's next
+  login for its `Retry-After`.
+
+## Redirects
+
+No request follows a redirect, neither in the handshake nor through `Client` or
+the `*http.Client` from `Login` and `HTTPClient()`. Following one would turn a
+redirected write into a `GET` that looks successful, or resend the password or
+OTP to another host. `Client` methods return a 3xx as an `*APIError`; the
+`*http.Client` returns the 3xx response itself. The exception is a malformed
+`Location` header, which `net/http` rejects first with a `*url.Error`. A
+redirect to a login page is session loss, as described below.
 
 ## Session refresh
 
@@ -38,14 +76,16 @@ and impersonation succeed, then replays the request at most once:
 - Request bodies are buffered, so a retried write sends byte-identical content.
 - Only session loss is retried. A `5xx` is returned untouched so the caller can
   decide (the CSI driver maps it to `UNAVAILABLE` and lets the CO retry).
-- Rate limits honor valid `Retry-After` seconds or HTTP dates. Without one,
-  retries use bounded exponential backoff with jitter. A cycle makes at most
-  four handshakes; credentials rejected at login are not retried. An OTP
+- Rate limits honor valid `Retry-After` seconds or HTTP dates, up to two
+  minutes. A longer deadline persisted by an earlier version is shortened to two
+  minutes when it is loaded. Without a `Retry-After`, retries use bounded
+  exponential backoff with jitter. A cycle makes at most four handshakes;
+  credentials rejected at login are not retried. An OTP
   rejection can wait for one new TOTP window, because rejection alone does not
   establish whether the code was replayed or the clocks differ.
-- After the server accepts an OTP, the SDK remembers the TOTP step against the
-  normalized endpoint, authenticating username, and a one-way OTP-secret
-  binding. A later necessary handshake for that account skips a known-spent
+- As soon as the server answers an OTP with a 2xx, even if the body then cannot
+  be read, the SDK remembers the TOTP step against the normalized endpoint,
+  authenticating username, and a one-way OTP-secret binding. A later necessary handshake for that account skips a known-spent
   step before sending the password-stage request. Valid cached sessions are
   still reused first. Independent clients in one process coordinate this state;
   with `SessionCacheDir`, it also survives restarts for processes sharing that
@@ -96,8 +136,10 @@ Set `Config.SessionCacheDir` (or `LoginOptions.SessionCacheDir` with
 `LoginWithOptions`) to an absolute private directory to reuse a session across
 short-lived local processes. Caching is disabled by default. The directory
 must be owned by the current user with mode `0700`; entries and lock files use
-`0600`. Unsafe permissions, symlinks, and corrupt entries return actionable
-errors. Entries contain bearer cookies, cookie scope and expiry, an identity
+`0600`. Unsafe permissions and symlinks return actionable errors. A corrupt
+session entry is a cache miss: a fresh login replaces it. A corrupt
+account-retry entry holds logins back for two minutes and is then ignored.
+Entries contain bearer cookies, cookie scope and expiry, an identity
 binding, generation, and retry timing. They never contain the password or TOTP
 seed. Session cookies without server expiry get a local 30-minute upper bound;
 revoked cookies still use normal recovery.
@@ -176,7 +218,16 @@ func main() {
 `APIError` carries `StatusCode`, `Body`, `Method` and `URL`, and renders as
 `"%d: %s"` so existing string-matching continues to work. Branch on
 `StatusCode` (and inspect `Body` when a status is overloaded, e.g. a `403`
-hotplug-limit rejection vs. a permission denial).
+hotplug-limit rejection vs. a permission denial). The status is kept when the
+error body is too large or cannot be read; `Body` then says so.
+
+A 2xx without a body returns `ErrEmptyResponse` (test with `errors.Is`) when the
+caller passed a target to decode into, because the untouched target would read
+as an empty list or a blank object. With a `nil` target it is a success. After a
+write, the error does not say whether the write took effect.
+
+`UserAgent` is sent with every request, including those made through
+`HTTPClient()`, unless the request sets its own `User-Agent` header.
 
 ### Terraform provider (`Login`)
 

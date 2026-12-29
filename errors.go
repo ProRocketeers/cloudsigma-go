@@ -15,6 +15,12 @@ import (
 // silently truncating the body, so callers can detect it with errors.Is.
 var ErrResponseTooLarge = errors.New("cloudsigma: response body too large")
 
+// ErrEmptyResponse reports a 2xx response without a body to a caller that
+// asked for decoded JSON. Without it the untouched target would read as an
+// empty list or a blank object. It says nothing about whether a write took
+// effect.
+var ErrEmptyResponse = errors.New("cloudsigma: empty response body")
+
 // ErrOTPStateStorage reports that accepted-OTP coordination metadata could not
 // be read or safely persisted. Authentication fails closed rather than risk a
 // known OTP replay when local coordination is unavailable.
@@ -34,8 +40,25 @@ func readCapped(body io.Reader, limit int64) ([]byte, error) {
 	return payload, nil
 }
 
-// APIError is returned for any non-2xx HTTP response, from the JSON client and
-// from the login handshake. Callers branch on StatusCode via errors.As; Body
+// errLoginRedirect marks a handshake response that redirects to a login page:
+// the server's other way to answer 401.
+var errLoginRedirect = errors.New("cloudsigma: redirected to a login page")
+
+// errNotImpersonating marks a readable profile that does not name the target.
+var errNotImpersonating = errors.New("cloudsigma: session does not act as the impersonated user")
+
+// unreadBody stands in for an error response's body that readCapped could not
+// return. The status is already known, so it must not be lost with the body.
+func unreadBody(err error, limit int64) string {
+	if errors.Is(err, ErrResponseTooLarge) {
+		return fmt.Sprintf("<response body exceeded %d bytes>", limit)
+	}
+	return fmt.Sprintf("<response body unreadable: %v>", err)
+}
+
+// APIError is returned for any non-2xx HTTP response, a redirect included, from
+// the JSON client and from the login handshake. The status survives a body that
+// could not be read; Body then says so. Callers branch on StatusCode via errors.As; Body
 // carries the response text needed to distinguish e.g. a 403 hotplug-limit
 // rejection from a plain permission denial.
 type APIError struct {
@@ -162,7 +185,7 @@ func classifyAuthError(stage AuthStage, err error) *AuthError {
 					kind = AuthKindPermissionDenied
 				}
 			case AuthStageImpersonation:
-				if apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden {
+				if apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden || errors.Is(err, errLoginRedirect) {
 					kind = AuthKindPermissionDenied
 				}
 			case AuthStageSessionRecovery:
@@ -207,24 +230,26 @@ func authRetryAfter(err error) time.Duration {
 // accountLockoutWait outlasts T-Cloud's one-minute authentication lockout.
 const accountLockoutWait = 61 * time.Second
 
+// maxRetryAfter bounds every server-directed wait, in memory and persisted. It
+// outlasts T-Cloud's one-minute lockout; a longer Retry-After would freeze the
+// account, across restarts when a session cache is used.
+const maxRetryAfter = 2 * time.Minute
+
+// parseRetryAfter reads delta-seconds or an HTTP date, capped at maxRetryAfter.
+// Missing, malformed, negative and past values are zero.
 func parseRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
-		maxSeconds := int64((1<<63 - 1) / int64(time.Second))
-		if seconds >= 0 && seconds <= maxSeconds {
-			return time.Duration(seconds) * time.Second
-		}
-		return 0
+	// ParseInt saturates out-of-range values, which keeps their sign.
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		seconds = min(max(seconds, 0), int64(maxRetryAfter/time.Second))
+		return time.Duration(seconds) * time.Second
 	}
 	when, err := http.ParseTime(value)
 	if err != nil {
 		return 0
 	}
-	if delay := when.Sub(now); delay > 0 {
-		return delay
-	}
-	return 0
+	return min(max(when.Sub(now), 0), maxRetryAfter)
 }

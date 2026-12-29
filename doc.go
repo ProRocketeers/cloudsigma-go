@@ -12,6 +12,11 @@
 // returns a *Client with Get/Post/Put/Delete helpers. It does not cache, so each
 // caller owns its session.
 //
+// When a user is impersonated, the handshake succeeds only once the API's
+// profile/ reports that user's UUID. No client follows redirects: Client methods
+// return a 3xx as an *APIError, and the *http.Client returns the response. A
+// malformed Location header fails earlier, as net/http's *url.Error.
+//
 // Both Login and New attach a transport that detects a 401, a login redirect,
 // and the measured impersonation-closed 403 when impersonation is configured.
 // Recovery authenticates into a fresh cookie jar, publishes it after the full
@@ -29,7 +34,8 @@
 // clients in one process coordinate accepted steps without disk storage.
 // Coordination is local and does not impose a production attempt quota. A
 // response body larger than the read cap yields ErrResponseTooLarge instead of
-// a truncated payload.
+// a truncated payload, and a 2xx without a body yields ErrEmptyResponse when the
+// caller asked for decoded JSON.
 //
 // The package uses only the Go standard library.
 package cloudsigma

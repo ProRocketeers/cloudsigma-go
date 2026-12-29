@@ -28,13 +28,9 @@ const loginResponseBytes = 1 << 16
 
 // TOTP returns the RFC 6238 code for a base32 secret at time t.
 func TOTP(secret string, t time.Time) (string, error) {
-	// Authenticator apps display the secret in space-separated groups.
-	secret = normalizeOTPSecret(secret)
-
-	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
-	key, err := enc.DecodeString(strings.TrimRight(secret, "="))
+	key, err := otpKey(secret)
 	if err != nil {
-		return "", fmt.Errorf("otp_secret is not valid base32: %w", err)
+		return "", err
 	}
 
 	msg := make([]byte, 8)
@@ -46,6 +42,15 @@ func TOTP(secret string, t time.Time) (string, error) {
 	off := sum[len(sum)-1] & 0x0f
 	code := binary.BigEndian.Uint32(sum[off:off+4]) & 0x7fffffff
 	return fmt.Sprintf("%06d", code%1000000), nil
+}
+
+func otpKey(secret string) ([]byte, error) {
+	// Authenticator apps display the secret in space-separated groups.
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(normalizeOTPSecret(secret))
+	if err != nil {
+		return nil, fmt.Errorf("otp_secret is not valid base32: %w", err)
+	}
+	return key, nil
 }
 
 var (
@@ -62,8 +67,10 @@ type sessionCacheCall struct {
 
 // Login performs the login + verify_otp handshake and returns an http.Client
 // whose requests carry the verified session and transparently re-authenticate
-// if the session expires. baseURL is host and path without a scheme, e.g.
-// "prg1.t-cloud.eu/api/2.0/".
+// if the session expires. The client follows no redirect: a 3xx is returned as
+// the response. baseURL is host and path without a scheme, e.g.
+// "prg1.t-cloud.eu/api/2.0/". impersonate is the UUID of the user to act as, or
+// empty for none.
 //
 // Sessions are cached per credential set. The provider is muxed, so both
 // servers configure independently, and the API rejects a TOTP code that has
@@ -153,8 +160,7 @@ func LoginWithOptions(ctx context.Context, baseURL, username, password, otpSecre
 		return nil, err
 	}
 
-	_, initialJar := refresher.snapshot()
-	client := &http.Client{Jar: initialJar, Timeout: auth.timeout, Transport: refresher.transport()}
+	client := refresher.client()
 	if cacheable {
 		cachedClient = client
 	}
@@ -204,6 +210,16 @@ func newAuthenticatorWithEvents(baseURL, username, password, otpSecret, imperson
 	}
 	origin := u.Scheme + "://" + u.Host
 
+	// An unusable secret must not cost a password login, which counts against
+	// the account's authentication budget.
+	key, err := otpKey(otpSecret)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) == 0 {
+		return nil, errors.New("otp_secret is empty")
+	}
+
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
@@ -229,6 +245,17 @@ func newAuthenticatorWithEvents(baseURL, username, password, otpSecret, imperson
 	}, nil
 }
 
+// noRedirects makes an http.Client return a 3xx instead of following it.
+// Following turns a redirected PUT, POST or DELETE into a GET whose page reads
+// as the write's success, and a 307/308 would resend the password or OTP to
+// wherever the Location points.
+func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// client returns a bare client, without session recovery, on jar.
+func (a *authenticator) client(jar http.CookieJar) *http.Client {
+	return &http.Client{Jar: jar, Timeout: a.timeout, CheckRedirect: noRedirects}
+}
+
 func (a *authenticator) handshake(ctx context.Context) error {
 	a.emit(AuthEvent{
 		Type:    AuthEventHandshakeStart,
@@ -242,7 +269,7 @@ func (a *authenticator) handshake(ctx context.Context) error {
 		}
 	}
 
-	client := &http.Client{Jar: a.jar, Timeout: a.timeout}
+	client := a.client(a.jar)
 
 	body, _ := json.Marshal(map[string]string{"username": a.username, "password": a.password})
 	if _, err := a.doJSON(ctx, client, http.MethodPost, a.root+"accounts/action/?do=login", body, nil, AuthStageLogin, 0); err != nil {
@@ -279,37 +306,88 @@ func (a *authenticator) handshake(ctx context.Context) error {
 	}
 
 	if a.impersonate != "" {
-		// Impersonation is a GET that mutates the session: subsequent requests
-		// act as the target user. It is unsafe, so it carries CSRF.
-		headers := map[string]string{"X-CSRFToken": csrf(a.jar, a.apiURL)}
-		req, err := a.newRequest(ctx, http.MethodGet, a.root+"impersonate/"+a.impersonate+"/", nil, headers)
-		if err != nil {
-			return a.finishHandshake(AuthStageImpersonation, err)
+		err := a.startImpersonation(ctx, client)
+		if err == nil {
+			err = a.confirmImpersonation(ctx, client)
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return a.finishHandshake(AuthStageImpersonation, err)
-		}
-		payload, readErr := readCapped(resp.Body, loginResponseBytes)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return a.finishHandshake(AuthStageImpersonation, readErr)
-		}
-		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			return a.finishHandshake(AuthStageImpersonation, &authAPIError{
-				APIError: &APIError{
-					StatusCode: resp.StatusCode,
-					Body:       strings.TrimSpace(string(payload)),
-					Method:     http.MethodGet,
-					URL:        req.URL.String(),
-				},
-				retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), a.now()),
-			})
-		}
-		return a.finishHandshake(AuthStageImpersonation, nil)
+		return a.finishHandshake(AuthStageImpersonation, err)
 	}
 
 	return a.finishHandshake(AuthStageOTPVerification, nil)
+}
+
+// startImpersonation asks the server to act as the target user from here on. It
+// is a GET that mutates the session, so it carries CSRF. T-Cloud answers 302 to
+// its web UI, which is success and is not fetched; a redirect to a login page
+// or to another origin is not.
+func (a *authenticator) startImpersonation(ctx context.Context, client *http.Client) error {
+	headers := map[string]string{"X-CSRFToken": csrf(a.jar, a.apiURL)}
+	request, err := a.newRequest(ctx, http.MethodGet, a.root+"impersonate/"+a.impersonate+"/", nil, headers)
+	if err != nil {
+		return err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer closeBody(response)
+
+	if response.StatusCode >= 200 && response.StatusCode <= 299 {
+		return nil
+	}
+	if response.StatusCode < 300 || response.StatusCode > 399 {
+		return a.responseError(response)
+	}
+	location, err := response.Location()
+	switch {
+	case err != nil:
+		return fmt.Errorf("cloudsigma: impersonation redirect without a usable Location: %w", a.responseError(response))
+	case !sameOrigin(location, a.apiURL):
+		return fmt.Errorf("cloudsigma: impersonation redirected to another origin: %w", a.responseError(response))
+	case isLoginRedirect(location.String()):
+		return a.responseError(response)
+	}
+	return nil
+}
+
+// confirmImpersonation checks that the API itself reports the target as the
+// session's user. Otherwise every request would silently act on the
+// authenticating login's own account.
+func (a *authenticator) confirmImpersonation(ctx context.Context, client *http.Client) error {
+	request, err := a.newRequest(ctx, http.MethodGet, a.root+"profile/", nil, map[string]string{"Accept": "application/json"})
+	if err != nil {
+		return err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer closeBody(response)
+
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		return a.responseError(response)
+	}
+	payload, err := readCapped(response.Body, loginResponseBytes)
+	if err != nil {
+		return fmt.Errorf("cloudsigma: read profile to confirm impersonation: %w", err)
+	}
+	var profile struct {
+		UUID string `json:"uuid"`
+	}
+	if err := json.Unmarshal(payload, &profile); err != nil {
+		return fmt.Errorf("%w: undecodable profile: %w", errNotImpersonating, err)
+	}
+	if profile.UUID == "" {
+		return fmt.Errorf("%w: profile names no user", errNotImpersonating)
+	}
+	if !strings.EqualFold(profile.UUID, a.impersonate) {
+		return &AuthError{
+			Stage: AuthStageImpersonation,
+			Kind:  AuthKindPermissionDenied,
+			Cause: fmt.Errorf("%w: acts as %q, want %q", errNotImpersonating, profile.UUID, a.impersonate),
+		}
+	}
+	return nil
 }
 
 func (a *authenticator) finishHandshake(stage AuthStage, err error) error {
@@ -384,32 +462,45 @@ func (a *authenticator) doJSON(ctx context.Context, client *http.Client, method,
 	}
 	defer func() { _ = response.Body.Close() }()
 
-	payload, err := readCapped(response.Body, loginResponseBytes)
-	if err != nil {
-		a.emitAttemptResult(stage, response.StatusCode, err)
-		return nil, err
-	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		apiErr := &authAPIError{
-			APIError: &APIError{
-				StatusCode: response.StatusCode,
-				Body:       strings.TrimSpace(string(payload)),
-				Method:     method,
-				URL:        url,
-			},
-			retryAfter: parseRetryAfter(response.Header.Get("Retry-After"), a.now()),
-		}
+		apiErr := a.responseError(response)
 		a.emitAttemptResult(stage, response.StatusCode, apiErr)
 		return nil, apiErr
 	}
+	// The status alone spends the code, so record it before the body can fail.
 	if stage == AuthStageOTPVerification && a.acceptOTPStep != nil {
 		if err := a.acceptOTPStep(otpStep); err != nil {
 			a.emitAttemptResult(stage, response.StatusCode, nil)
 			return nil, err
 		}
 	}
-	a.emitAttemptResult(stage, response.StatusCode, nil)
-	return payload, nil
+	payload, err := readCapped(response.Body, loginResponseBytes)
+	a.emitAttemptResult(stage, response.StatusCode, err)
+	return payload, err
+}
+
+// responseError turns a refused handshake response into an error that keeps its
+// status and Retry-After even when the body cannot be read. A redirect to a
+// login page is errLoginRedirect too.
+func (a *authenticator) responseError(response *http.Response) error {
+	payload, err := readCapped(response.Body, loginResponseBytes)
+	body := strings.TrimSpace(string(payload))
+	if err != nil {
+		body = unreadBody(err, loginResponseBytes)
+	}
+	refused := &authAPIError{
+		APIError: &APIError{
+			StatusCode: response.StatusCode,
+			Body:       body,
+			Method:     response.Request.Method,
+			URL:        response.Request.URL.String(),
+		},
+		retryAfter: parseRetryAfter(response.Header.Get("Retry-After"), a.now()),
+	}
+	if response.StatusCode <= 399 && isLoginRedirect(response.Header.Get("Location")) {
+		return fmt.Errorf("%w: %w", errLoginRedirect, refused)
+	}
+	return refused
 }
 
 func (a *authenticator) emitAttemptResult(stage AuthStage, status int, err error) {
@@ -548,27 +639,64 @@ func (r *refresher) saveRateLimit() error {
 // refreshes dozens of resources at once) to the API with a dead cookie, and
 // T-Cloud answers the login that follows that burst with 429 on every attempt.
 // Transport errors count as valid: the refresh transport still recovers later.
-func (r *refresher) stillValid(ctx context.Context, jar http.CookieJar) bool {
+//
+// An impersonated session is used only once confirmed: one that fell back to
+// the authenticating login looks healthy but reads and writes the wrong
+// account. When the check has no clear result, stillValid returns an error. The
+// session may be fine, so the caller must neither use it nor spend a login on
+// replacing it.
+func (r *refresher) stillValid(ctx context.Context, jar http.CookieJar) (bool, error) {
+	client := r.auth.client(jar)
+	if r.auth.impersonate != "" {
+		err := r.auth.confirmImpersonation(ctx, client)
+		if err == nil || impersonationLost(err) {
+			return err == nil, nil
+		}
+		if isRateLimited(err) {
+			r.noteRateLimit(err, 0)
+			if saveErr := r.saveRateLimit(); saveErr != nil {
+				return false, saveErr
+			}
+		}
+		return false, classifyAuthError(AuthStageImpersonation, err)
+	}
 	request, err := r.auth.newRequest(ctx, http.MethodGet, r.auth.root+sessionProbePath, nil, nil)
 	if err != nil {
-		return true
-	}
-	client := &http.Client{
-		Jar:           jar,
-		Timeout:       r.auth.timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		return true, nil
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return true
+		return true, nil
 	}
 	defer closeBody(response)
-	return !isSessionLossFor(response, r.auth.impersonate != "")
+	return !isSessionLoss(response), nil
 }
 
-// sessionProbePath is a cheap authenticated read that works for impersonated
-// sessions too.
+// impersonationLost reports whether a confirmImpersonation error is the
+// server's definite answer about the session, as opposed to a request that
+// failed, was throttled or hit a server fault.
+func impersonationLost(err error) bool {
+	if errors.Is(err, errNotImpersonating) || errors.Is(err, ErrResponseTooLarge) {
+		return true
+	}
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && !isRateLimited(err) &&
+		apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout
+}
+
+// sessionProbePath is a cheap authenticated read.
 const sessionProbePath = "drives/?limit=1"
+
+// sessionCacheMiss reports whether a Load error means there is no reusable
+// session, so a fresh login replaces the entry. A corrupt entry is one: nobody
+// else would ever repair it. Unsafe files and accepted-OTP state are not.
+func sessionCacheMiss(err error) bool {
+	return errors.Is(err, ErrSessionCacheNotFound) ||
+		errors.Is(err, ErrSessionExpired) ||
+		errors.Is(err, ErrSessionCacheCredentialMismatch) ||
+		errors.Is(err, ErrSessionCacheCorrupt) ||
+		errors.Is(err, ErrSessionCookieNoExpiry)
+}
 
 func (r *refresher) initialize(ctx context.Context) error {
 	if r.store == nil {
@@ -587,25 +715,27 @@ func (r *refresher) initialize(ctx context.Context) error {
 		return err
 	}
 	defer lock.Close()
-	record, err := r.store.Load(ctx, r.storeKey)
+	record, err := r.store.loadRetryBounded(ctx, r.storeKey)
 	if err == nil && len(record.Cookies) > 0 {
-		jar, restoreErr := r.restoreRecord(record)
-		if restoreErr != nil {
-			return restoreErr
-		}
-		if r.stillValid(ctx, jar) {
-			r.mu.Lock()
-			r.jar = jar
-			r.generation = record.Generation
-			r.notBefore = record.RetryNotBefore
-			r.mu.Unlock()
-			return nil
+		if jar, restoreErr := r.restoreRecord(record); restoreErr == nil {
+			valid, err := r.stillValid(ctx, jar)
+			if err != nil {
+				return err
+			}
+			if valid {
+				r.mu.Lock()
+				r.jar = jar
+				r.generation = record.Generation
+				r.notBefore = record.RetryNotBefore
+				r.mu.Unlock()
+				return nil
+			}
 		}
 		// The cached cookie died (typically overnight). Log in now, under the
 		// account lock, as an uncached client would.
 		record.Cookies = nil
 	}
-	if err != nil && !errors.Is(err, ErrSessionCacheNotFound) && !errors.Is(err, ErrSessionExpired) && !errors.Is(err, ErrSessionCacheCredentialMismatch) {
+	if err != nil && !sessionCacheMiss(err) {
 		return err
 	}
 	if remaining := record.RetryNotBefore.Sub(r.auth.now()); remaining > 0 {
@@ -763,12 +893,23 @@ func (r *refresher) recover(ctx context.Context, seen uint64) (http.CookieJar, u
 		return nil, 0, err
 	}
 	defer lock.Close()
-	record, loadErr := r.store.Load(ctx, r.storeKey)
+	record, loadErr := r.store.loadRetryBounded(ctx, r.storeKey)
 	if loadErr == nil && len(record.Cookies) > 0 && record.Generation > seen {
-		jar, err := r.restoreRecord(record)
-		return jar, record.Generation, err
+		// Another process logged in meanwhile. It may run an SDK that never
+		// confirmed the impersonated user, so do that before adopting it.
+		if jar, restoreErr := r.restoreRecord(record); restoreErr == nil {
+			valid := true
+			if r.auth.impersonate != "" {
+				if valid, err = r.stillValid(ctx, jar); err != nil {
+					return nil, 0, err
+				}
+			}
+			if valid {
+				return jar, record.Generation, nil
+			}
+		}
 	}
-	if loadErr != nil && !errors.Is(loadErr, ErrSessionCacheNotFound) && !errors.Is(loadErr, ErrSessionExpired) && !errors.Is(loadErr, ErrSessionCacheCredentialMismatch) {
+	if loadErr != nil && !sessionCacheMiss(loadErr) {
 		return nil, 0, loadErr
 	}
 	if remaining := record.RetryNotBefore.Sub(r.auth.now()); remaining > 0 {
@@ -861,13 +1002,7 @@ func (r *refresher) login(ctx context.Context) (http.CookieJar, error) {
 			return candidate.jar, nil
 		}
 		if isRateLimited(err) && attempt == r.maxAttempts-1 {
-			delay := authRetryAfter(err)
-			if delay <= 0 {
-				delay = r.backoff(attempt)
-			}
-			r.mu.Lock()
-			r.notBefore = r.auth.now().Add(delay)
-			r.mu.Unlock()
+			r.noteRateLimit(err, attempt)
 		}
 		if !isRateLimited(err) || attempt == r.maxAttempts-1 {
 			return nil, err
@@ -879,14 +1014,7 @@ func (r *refresher) login(ctx context.Context) (http.CookieJar, error) {
 			Outcome:    authEventOutcomeRetrying,
 			RetryAfter: authRetryAfter(err),
 		})
-		delay := authRetryAfter(err)
-		if delay <= 0 {
-			delay = r.backoff(attempt)
-		}
-		notBefore := r.auth.now().Add(delay)
-		r.mu.Lock()
-		r.notBefore = notBefore
-		r.mu.Unlock()
+		notBefore, delay := r.noteRateLimit(err, attempt)
 		if sleepErr := r.auth.sleep(ctx, delay); sleepErr != nil {
 			return nil, &AuthError{Stage: authErrorStage(err, AuthStageLogin), Kind: AuthKindRateLimited, Cause: errors.Join(err, sleepErr), RetryAfter: delay}
 		}
@@ -899,6 +1027,20 @@ func (r *refresher) login(ctx context.Context) (http.CookieJar, error) {
 	return nil, err
 }
 
+// noteRateLimit records when the server allows the next login: after the wait it
+// asked for, else after the attempt's backoff.
+func (r *refresher) noteRateLimit(err error, attempt int) (notBefore time.Time, delay time.Duration) {
+	delay = authRetryAfter(err)
+	if delay <= 0 {
+		delay = r.backoff(attempt)
+	}
+	notBefore = r.auth.now().Add(delay)
+	r.mu.Lock()
+	r.notBefore = notBefore
+	r.mu.Unlock()
+	return notBefore, delay
+}
+
 func (r *refresher) backoff(attempt int) time.Duration {
 	delay := r.baseDelay << attempt
 	if delay <= 0 || delay > r.maxDelay {
@@ -908,6 +1050,12 @@ func (r *refresher) backoff(attempt int) time.Duration {
 		delay = r.jitter(delay)
 	}
 	return delay
+}
+
+// client returns the recovering client callers use, on the current session.
+func (r *refresher) client() *http.Client {
+	_, jar := r.snapshot()
+	return &http.Client{Jar: jar, Timeout: r.auth.timeout, Transport: r.transport(), CheckRedirect: noRedirects}
 }
 
 func (r *refresher) transport() http.RoundTripper {
@@ -973,7 +1121,7 @@ func (r *refresher) persistIneffective(generation uint64, failure error, done ch
 		}
 		defer lock.Close()
 		record, err := r.store.Load(ctx, r.storeKey)
-		if errors.Is(err, ErrSessionCacheNotFound) || errors.Is(err, ErrSessionCacheCredentialMismatch) || errors.Is(err, ErrSessionExpired) {
+		if sessionCacheMiss(err) {
 			return nil
 		}
 		if err != nil {
@@ -1082,6 +1230,9 @@ func (t *refreshTransport) attempt(request *http.Request, body []byte, jar http.
 	}
 	clone.Header.Del("Authorization")
 	clone.Header.Set("Referer", t.origin)
+	if _, explicit := clone.Header["User-Agent"]; !explicit && t.auth.userAgent != "" {
+		clone.Header.Set("User-Agent", t.auth.userAgent)
+	}
 	// http.Client's exposed initial jar may have added old cookies. Always use
 	// the jar captured with this session generation.
 	clone.Header.Del("Cookie")
@@ -1210,6 +1361,12 @@ func isLoginRedirect(location string) bool {
 		}
 	}
 	return false
+}
+
+// sameOrigin compares scheme, host and port; case and a spelled-out default
+// port do not matter.
+func sameOrigin(a, b *url.URL) bool {
+	return normalizedAuthEndpoint(a.Scheme+"://"+a.Host) == normalizedAuthEndpoint(b.Scheme+"://"+b.Host)
 }
 
 func isRateLimited(err error) bool {
