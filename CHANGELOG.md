@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/ProRocketeers/cloudsigma-go/compare/v0.4.0...v0.4.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* confirm the impersonated user, follow no redirects and bound Retry-After ([#7](https://github.com/ProRocketeers/cloudsigma-go/issues/7)) ([3d500a0](https://github.com/ProRocketeers/cloudsigma-go/commit/3d500a0d9548302b0d98f6ccec9a28b365ae6d1d))
+
 ## [0.4.0](https://github.com/ProRocketeers/cloudsigma-go/compare/v0.3.1...v0.4.0) (2026-10-09)
 
 
